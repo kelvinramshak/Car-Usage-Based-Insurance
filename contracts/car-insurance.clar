@@ -5,10 +5,12 @@
 (define-constant ERR_INSUFFICIENT_FUNDS (err u402))
 (define-constant ERR_POLICY_EXPIRED (err u403))
 (define-constant ERR_CLAIM_EXISTS (err u409))
+(define-constant ERR_RENEWAL_NOT_ELIGIBLE (err u410))
 
 (define-data-var next-policy-id uint u1)
 (define-data-var next-claim-id uint u1)
 (define-data-var base-premium uint u1000000)
+(define-data-var renewal-discount-rate uint u10)
 
 (define-map policies 
   { policy-id: uint }
@@ -307,4 +309,57 @@
 
 (define-read-only (get-contract-balance)
   (stx-get-balance (as-contract tx-sender))
+)
+
+(define-private (calculate-renewal-discount (policy-id uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (risk-score (get risk-score policy))
+      (base-discount (var-get renewal-discount-rate))
+      (risk-bonus (if (<= risk-score u30) u15
+                   (if (<= risk-score u50) u10
+                    (if (<= risk-score u70) u5 u0))))
+      (total-discount (+ base-discount risk-bonus))
+    )
+    (ok total-discount)
+  )
+)
+
+(define-public (renew-policy (policy-id uint) (duration-blocks uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (current-end-block (get end-block policy))
+      (discount-percent (unwrap! (calculate-renewal-discount policy-id) ERR_INVALID_TELEMETRY))
+      (base (var-get base-premium))
+      (discounted-premium (- base (/ (* base discount-percent) u100)))
+      (new-end-block (+ current-end-block duration-blocks))
+    )
+    (asserts! (is-eq tx-sender (get owner policy)) ERR_UNAUTHORIZED)
+    (asserts! (get active policy) ERR_POLICY_EXPIRED)
+    (asserts! (>= block-height (- current-end-block u1000)) ERR_RENEWAL_NOT_ELIGIBLE)
+    (try! (stx-transfer? discounted-premium tx-sender (as-contract tx-sender)))
+    (map-set policies
+      { policy-id: policy-id }
+      (merge policy {
+        end-block: new-end-block,
+        balance: (+ (get balance policy) discounted-premium),
+        premium: discounted-premium
+      })
+    )
+    (ok discounted-premium)
+  )
+)
+
+(define-read-only (get-renewal-quote (policy-id uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (discount-percent (unwrap! (calculate-renewal-discount policy-id) ERR_INVALID_TELEMETRY))
+      (base (var-get base-premium))
+      (discounted-premium (- base (/ (* base discount-percent) u100)))
+    )
+    (ok { premium: discounted-premium, discount: discount-percent })
+  )
 )
