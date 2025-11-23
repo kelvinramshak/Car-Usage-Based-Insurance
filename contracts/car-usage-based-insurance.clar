@@ -7,11 +7,15 @@
 (define-constant ERR-CLAIM-EXISTS (err u106))
 (define-constant ERR-CLAIM-NOT-FOUND (err u107))
 (define-constant ERR-INVALID-RISK-SCORE (err u108))
+(define-constant ERR-INVALID-REFERRAL (err u109))
+(define-constant ERR-SELF-REFERRAL (err u110))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var policy-counter uint u0)
 (define-data-var claim-counter uint u0)
 (define-data-var base-premium uint u1000)
+(define-data-var referral-reward-percent uint u10)
+(define-data-var max-referral-discount uint u500)
 
 (define-map policies
   { policy-id: uint }
@@ -61,6 +65,22 @@
     policy-id: uint,
     authorized: bool,
     last-ping: uint
+  })
+
+(define-map referrals
+  { referrer-policy-id: uint }
+  {
+    total-referrals: uint,
+    total-rewards: uint,
+    active-referrals: uint
+  })
+
+(define-map referral-links
+  { referred-policy-id: uint }
+  {
+    referrer-policy-id: uint,
+    reward-given: uint,
+    created-at: uint
   })
 
 (define-private (is-contract-owner)
@@ -260,6 +280,83 @@
     (var-set base-premium new-premium)
     (ok true)))
 
+(define-public (create-policy-with-referral (vehicle-id (string-ascii 20)) (referrer-policy-id uint))
+  (let (
+    (policy-id (+ (var-get policy-counter) u1))
+    (initial-premium (var-get base-premium))
+    (referrer-data (unwrap! (get-policy-by-id referrer-policy-id) ERR-INVALID-REFERRAL))
+    (reward-amount (/ (* initial-premium (var-get referral-reward-percent)) u100))
+    (capped-reward (if (> reward-amount (var-get max-referral-discount)) (var-get max-referral-discount) reward-amount))
+    (discounted-premium (- initial-premium capped-reward))
+  )
+  (asserts! (> (len vehicle-id) u0) ERR-INVALID-AMOUNT)
+  (asserts! (is-policy-active referrer-policy-id) ERR-POLICY-EXPIRED)
+  (asserts! (not (is-eq (get holder referrer-data) tx-sender)) ERR-SELF-REFERRAL)
+  (var-set policy-counter policy-id)
+  (map-set policies
+    { policy-id: policy-id }
+    {
+      holder: tx-sender,
+      vehicle-id: vehicle-id,
+      premium: discounted-premium,
+      balance: u0,
+      risk-score: u50,
+      miles-driven: u0,
+      harsh-events: u0,
+      speed-violations: u0,
+      created-at: stacks-block-height,
+      expires-at: (+ stacks-block-height u52560),
+      active: true
+    })
+  (map-set referral-links
+    { referred-policy-id: policy-id }
+    {
+      referrer-policy-id: referrer-policy-id,
+      reward-given: capped-reward,
+      created-at: stacks-block-height
+    })
+  (match (map-get? referrals { referrer-policy-id: referrer-policy-id })
+    existing-referrals
+      (map-set referrals
+        { referrer-policy-id: referrer-policy-id }
+        {
+          total-referrals: (+ (get total-referrals existing-referrals) u1),
+          total-rewards: (+ (get total-rewards existing-referrals) capped-reward),
+          active-referrals: (+ (get active-referrals existing-referrals) u1)
+        })
+      (map-set referrals
+        { referrer-policy-id: referrer-policy-id }
+        {
+          total-referrals: u1,
+          total-rewards: capped-reward,
+          active-referrals: u1
+        }))
+  (map-set policies
+    { policy-id: referrer-policy-id }
+    (merge referrer-data { balance: (+ (get balance referrer-data) capped-reward) }))
+  (ok policy-id)))
+
+(define-public (claim-referral-bonus (policy-id uint))
+  (let (
+    (policy-data (unwrap! (get-policy-by-id policy-id) ERR-POLICY-NOT-FOUND))
+    (referral-data (unwrap! (map-get? referrals { referrer-policy-id: policy-id }) ERR-INVALID-REFERRAL))
+    (bonus-amount (/ (* (get total-referrals referral-data) u50) u1))
+  )
+  (asserts! (is-policy-holder policy-id tx-sender) ERR-NOT-AUTHORIZED)
+  (asserts! (is-policy-active policy-id) ERR-POLICY-EXPIRED)
+  (asserts! (>= (get total-referrals referral-data) u5) ERR-INVALID-REFERRAL)
+  (map-set policies
+    { policy-id: policy-id }
+    (merge policy-data { balance: (+ (get balance policy-data) bonus-amount) }))
+  (ok bonus-amount)))
+
+(define-public (set-referral-reward (new-percent uint))
+  (begin
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (<= new-percent u50) ERR-INVALID-AMOUNT)
+    (var-set referral-reward-percent new-percent)
+    (ok true)))
+
 (define-public (deactivate-policy (policy-id uint))
   (let ((policy-data (unwrap! (get-policy-by-id policy-id) ERR-POLICY-NOT-FOUND)))
     (asserts! (is-policy-holder policy-id tx-sender) ERR-NOT-AUTHORIZED)
@@ -291,4 +388,18 @@
     total-claims: (var-get claim-counter),
     base-premium: (var-get base-premium)
   })
+
+(define-read-only (get-referral-stats (policy-id uint))
+  (map-get? referrals { referrer-policy-id: policy-id }))
+
+(define-read-only (get-referral-link (policy-id uint))
+  (map-get? referral-links { referred-policy-id: policy-id }))
+
+(define-read-only (calculate-referral-discount)
+  (let (
+    (base (var-get base-premium))
+    (reward-percent (var-get referral-reward-percent))
+    (discount (/ (* base reward-percent) u100))
+  )
+  (if (> discount (var-get max-referral-discount)) (var-get max-referral-discount) discount)))
 
